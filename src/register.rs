@@ -100,7 +100,10 @@ where
 {
     /// Merge two register values
     pub fn merge(&mut self, other: &Register<T, Tag, CL>) {
-        if other.length > self.length && other.length.is_odd() {
+        // Longer wins regardless of parity. An even winner is a hidden
+        // tombstone, so this only affects hidden state — but hidden tags
+        // drive `retain`/`min_tag`, so they must be order-independent.
+        if other.length > self.length {
             self.item = other.item.clone();
             self.tag = other.tag;
         }
@@ -169,7 +172,9 @@ mod tests {
     fn is_merge_commutative(xs: Vec<Register<u8, u8, u8>>) -> bool {
         let left = xs.iter().fold(Register::default(), merge);
         let right = xs.iter().rfold(Register::default(), merge);
-        left.get() == right.get()
+        // full state, not just the visible projection: hidden (tombstone)
+        // state drives `retain`/`min_tag` decisions and must be confluent
+        left == right
     }
 
     #[test]
@@ -189,5 +194,122 @@ mod tests {
         let left = xs.iter().fold(Register::default(), merge);
         let right = xs.iter().rfold(Register::default(), merge);
         assert_eq!(left.get(), right.get());
+    }
+
+    // Regression witnesses for merge-order invariants. Each witness is
+    // synthetic: small round numbers whose *shape* is the point, stated in
+    // the comment. The originals were shrunk quickcheck counterexamples
+    // from the 2026-12 experiment where the length-win branch used
+    // `max(self.tag, other.tag)` instead of the winner's tag; quickcheck's
+    // shrunk input is preserved in each comment for provenance. If one of
+    // these fails, the winner's-tag rule broke: a register must carry only
+    // its own tag, so a shorter register's tag can never leak into the
+    // result. Any pair with the stated shape exhibits the same property.
+
+    #[test]
+    fn test_max_tag_regression_shorter_higher_tag() {
+        // Shape: a SHORT register whose tag is HIGHER than the long
+        // register's tag. The long register wins on length and brings only
+        // its own tag, in either merge order.
+        // (quickcheck shrunk the original failure to
+        //  [(47, tag 34, len 175), (141, tag 161, len 5)].)
+        let shorter = Register { item: 1, tag: 9, length: 1 };
+        let longer = Register { item: 2, tag: 3, length: 5 };
+        let mut left = shorter.clone();
+        left.merge(&longer);
+        let mut right = longer.clone();
+        right.merge(&shorter);
+        assert_eq!(left, right);
+    }
+
+    #[test]
+    fn test_even_max_length_confluence() {
+        // Shape: a short ADD (odd length) and a long TOMBSTONE (even).
+        // Before the parity condition was dropped from the length-win
+        // branch, the tombstone overwrote only `length`, so whichever
+        // register merged first had its item embedded in the result.
+        // (quickcheck's minimal witness was
+        //  [(0, tag 0, len 0), (1, tag 0, len 2)].)
+        let short_add = Register { item: 9, tag: 0, length: 1 };
+        let long_tombstone = Register { item: 3, tag: 0, length: 2 };
+        let mut left = short_add.clone();
+        left.merge(&long_tombstone);
+        let mut right = long_tombstone.clone();
+        right.merge(&short_add);
+        assert_eq!(left, right);
+    }
+
+    // Exhaustive law checks over the smallest domain in which every
+    // pairwise relation is inhabited: lengths 0..=5 cover equal / shorter /
+    // longer crossed with odd / even (0 is the empty-register edge); tags
+    // and items cover tie / higher / lower. These are deterministic and
+    // complete over that domain; the quickcheck laws above search the full
+    // u8 range randomly instead. The pre-fix parity condition violated
+    // commutativity and associativity on every pair whose maximum length
+    // was even.
+
+    const DOMAIN_LENGTHS: std::ops::RangeInclusive<u8> = 0..=5;
+    const DOMAIN_TAGS: std::ops::RangeInclusive<u8> = 0..=2;
+    const DOMAIN_ITEMS: std::ops::RangeInclusive<u8> = 0..=1;
+
+    fn law_domain() -> Vec<Register<u8, u8, u8>> {
+        let mut v = Vec::new();
+        for length in DOMAIN_LENGTHS.clone() {
+            for tag in DOMAIN_TAGS.clone() {
+                for item in DOMAIN_ITEMS.clone() {
+                    v.push(Register { item, tag, length });
+                }
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn merge_is_commutative_exhaustive() {
+        // a ⊕ b == b ⊕ a
+        let d = law_domain();
+        for a in &d {
+            for b in &d {
+                let mut ab = a.clone();
+                ab.merge(b);
+                let mut ba = b.clone();
+                ba.merge(a);
+                assert_eq!(ab, ba, "commutativity failed: a={:?} b={:?}", a, b);
+            }
+        }
+    }
+
+    #[test]
+    fn merge_is_idempotent_exhaustive() {
+        // a ⊕ a == a
+        for a in law_domain() {
+            let mut aa = a.clone();
+            aa.merge(&a);
+            assert_eq!(aa, a, "idempotence failed: a={:?}", a);
+        }
+    }
+
+    #[test]
+    fn merge_is_associative_exhaustive() {
+        // (a ⊕ b) ⊕ c == a ⊕ (b ⊕ c)
+        let d = law_domain();
+        for a in &d {
+            for b in &d {
+                for c in &d {
+                    let mut left = a.clone();
+                    left.merge(b);
+                    left.merge(c);
+                    let mut bc = b.clone();
+                    bc.merge(c);
+                    let mut right = a.clone();
+                    right.merge(&bc);
+                    assert_eq!(
+                        left, right,
+                        "associativity failed: a={:?} b={:?} c={:?}",
+                        a, b, c
+                    );
+                }
+            }
+        }
     }
 }

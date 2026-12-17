@@ -576,8 +576,10 @@ mod tests {
 
     #[quickcheck]
     fn test_merge_commutative(xs: Vec<Register<(u8, u8), u8, u8>>) -> bool {
-        let left: HashMap<u8, (u8, u8)> = xs.iter().fold(Map::default(), merge).into();
-        let right: HashMap<u8, (u8, u8)> = xs.iter().rfold(Map::default(), merge).into();
+        // full state, not the visible projection: hidden (tombstone) state
+        // drives `retain`/`min_tag` decisions and must be confluent too
+        let left: Map<u8, u8, u8, u8> = xs.iter().fold(Map::default(), merge);
+        let right: Map<u8, u8, u8, u8> = xs.iter().rfold(Map::default(), merge);
         left == right
     }
 
@@ -585,9 +587,54 @@ mod tests {
     fn is_merge_order_independent(xs: Vec<Register<(u8, u8), u8, u8>>) -> bool {
         let mut copy = xs.clone();
         copy.shuffle(&mut rand::rng());
-        let left: HashMap<u8, (u8, u8)> = xs.iter().fold(Map::default(), merge).into();
-        let right: HashMap<u8, (u8, u8)> = copy.iter().rfold(Map::default(), merge).into();
+        let left: Map<u8, u8, u8, u8> = xs.iter().fold(Map::default(), merge);
+        let right: Map<u8, u8, u8, u8> = copy.iter().rfold(Map::default(), merge);
         left == right
+    }
+
+    // Regression witnesses for merge-order invariants at the Map level
+    // (the register-level equivalents live in register.rs). Synthetic
+    // shapes; the original shrunk quickcheck inputs from the 2026-12
+    // max-tag experiment are preserved in each comment. If one fails, the
+    // winner's-tag rule broke: the winner must carry only its own tag.
+
+    #[test]
+    fn test_max_tag_regression_tombstone_first() {
+        // Shape: an EVEN tombstone with a HIGHER tag than the odd register
+        // that later wins on length. Under `max(self.tag, other.tag)`, the
+        // winner absorbed the tombstone's tag when the tombstone merged
+        // first. (quickcheck shrunk the original to
+        //  [((1,154), tag 241, len 158), ((1,253), tag 189, len 193)].)
+        let tombstone: Register<(u8, u8), u8, u8> =
+            Register { item: (1, 0), tag: 8, length: 2 };
+        let winner: Register<(u8, u8), u8, u8> =
+            Register { item: (1, 1), tag: 2, length: 3 };
+        let mut left = Map::default();
+        left.merge_register(tombstone.clone(), 0);
+        left.merge_register(winner.clone(), 0);
+        let mut right = Map::default();
+        right.merge_register(winner, 0);
+        right.merge_register(tombstone, 0);
+        assert_eq!(left, right);
+    }
+
+    #[test]
+    fn test_max_tag_regression_higher_tag_on_shorter() {
+        // Shape: a SHORTER register with a HIGHER tag, merged before the
+        // longer odd winner that carries the lower tag. (quickcheck shrunk
+        // the original to [((44,0), tag 139, len 255),
+        // ((44,145), tag 146, len 26)].)
+        let shorter: Register<(u8, u8), u8, u8> =
+            Register { item: (1, 1), tag: 8, length: 2 };
+        let longer: Register<(u8, u8), u8, u8> =
+            Register { item: (1, 0), tag: 2, length: 3 };
+        let mut left = Map::default();
+        left.merge_register(longer.clone(), 0);
+        left.merge_register(shorter.clone(), 0);
+        let mut right = Map::default();
+        right.merge_register(shorter, 0);
+        right.merge_register(longer, 0);
+        assert_eq!(left, right);
     }
 
     mod simple_model {
